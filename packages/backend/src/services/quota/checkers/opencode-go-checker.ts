@@ -3,118 +3,99 @@ import { z } from 'zod';
 import { logger } from '../../../utils/logger';
 import { defineChecker } from '../checker-registry';
 
-const DASHBOARD_BASE_URL = 'https://opencode.ai/workspace/';
-const DASHBOARD_URL_SUFFIX = '/go';
+const CONSOLE_BASE_URL = 'https://opencode.ai';
+const GO_STATUS_PATH = '/console/api/go/status';
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Gecko/20100101 Firefox/148.0';
-const SCRAPE_TIMEOUT_MS = 10_000;
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 5;
 
 interface OpenCodeGoWindow {
   usagePercent: number;
   resetsAt?: string;
 }
 
-function parseWindowUsage(html: string, field: string, now: number): OpenCodeGoWindow | null {
-  const rePctFirst = new RegExp(
-    `${field}:\\$R\\[\\d+\\]=\\{[^}]*usagePercent:(-?\\d+(?:\\.\\d+)?)[^}]*resetInSec:(-?\\d+(?:\\.\\d+)?)[^}]*\\}`
-  );
-  const reResetFirst = new RegExp(
-    `${field}:\\$R\\[\\d+\\]=\\{[^}]*resetInSec:(-?\\d+(?:\\.\\d+)?)[^}]*usagePercent:(-?\\d+(?:\\.\\d+)?)[^}]*\\}`
-  );
-
-  const pctFirstMatch = rePctFirst.exec(html);
-  if (pctFirstMatch) {
-    const usagePercent = Number(pctFirstMatch[1]);
-    const resetInSec = Number(pctFirstMatch[2]);
-    if (Number.isFinite(usagePercent) && Number.isFinite(resetInSec)) {
-      return { usagePercent, resetsAt: new Date(now + resetInSec * 1000).toISOString() };
-    }
-  }
-
-  const resetFirstMatch = reResetFirst.exec(html);
-  if (resetFirstMatch) {
-    const resetInSec = Number(resetFirstMatch[1]);
-    const usagePercent = Number(resetFirstMatch[2]);
-    if (Number.isFinite(usagePercent) && Number.isFinite(resetInSec)) {
-      return { usagePercent, resetsAt: new Date(now + resetInSec * 1000).toISOString() };
-    }
-  }
-
-  return null;
+interface ConsoleUsageWindow {
+  percent?: unknown;
+  usagePercent?: unknown;
+  resetsAt?: unknown;
+  resetAt?: unknown;
 }
 
-function parseRelativeResetToMs(relative: string): number | null {
-  // Allow leading text such as "about", but require a complete, nonempty duration.
-  const m =
-    /^[^\d-]*(?=\d)(?:(\d+(?:\.\d+)?)\s*d(?:ays?)?)?[\s,]*(?:(\d+(?:\.\d+)?)\s*h(?:ours?|rs?)?)?[\s,]*(?:(\d+(?:\.\d+)?)\s*m(?:ins?|inutes?)?)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s(?:ecs?|econds?)?)?\s*$/i.exec(
-      relative.trim()
-    );
-  if (!m) return null;
-  const days = Number(m[1] ?? 0);
-  const hours = Number(m[2] ?? 0);
-  const minutes = Number(m[3] ?? 0);
-  const seconds = Number(m[4] ?? 0);
-  if (![days, hours, minutes, seconds].every(Number.isFinite)) return null;
-  const totalMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000 + seconds * 1000;
-  return Number.isFinite(totalMs) && totalMs > 0 ? totalMs : null;
+function toFiniteNumber(value: unknown): number | null {
+  const n = typeof value === 'string' ? Number(value) : (value as number);
+  return typeof n === 'number' && Number.isFinite(n) ? n : null;
 }
 
-function parseCardUsage(html: string, name: string, now: number): OpenCodeGoWindow | null {
-  const labelIdx = html.indexOf(`aria-label="${name} usage used"`);
-  if (labelIdx < 0) return null;
+function toIsoString(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
 
-  // Header metadata precedes the progressbar. The previous usage label bounds the
-  // search independently of wrapper classes, so adjacent cards cannot supply it.
-  const tagStart = html.lastIndexOf('<', labelIdx);
-  const tagEnd = html.indexOf('>', labelIdx);
-  if (tagStart < 0 || tagEnd < 0) return null;
-  let cardStart = 0;
-  for (const label of html
-    .slice(0, tagStart)
-    .matchAll(/aria-label="(?:Rolling|Weekly|Monthly) usage used"/g)) {
-    cardStart = label.index + label[0].length;
-  }
-  const headSlice = html.slice(cardStart, tagStart);
+function parseUsageWindow(raw: ConsoleUsageWindow | undefined): OpenCodeGoWindow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const usagePercent = toFiniteNumber(raw.percent) ?? toFiniteNumber(raw.usagePercent);
+  if (usagePercent === null) return null;
+  const resetsAt = toIsoString(raw.resetsAt) ?? toIsoString(raw.resetAt);
+  return resetsAt ? { usagePercent, resetsAt } : { usagePercent };
+}
 
-  // Read only this progressbar's opening tag, regardless of attribute order.
-  const tagSlice = html.slice(tagStart, tagEnd + 1);
-  let usagePercent: number | null = null;
-  const nowMatch = /aria-valuenow="(-?\d+(?:\.\d+)?)"/.exec(tagSlice);
-  if (nowMatch && Number.isFinite(Number(nowMatch[1]))) {
-    usagePercent = Number(nowMatch[1]);
-  } else {
-    // Cross-checks: aria-valuetext, then the visible badge percent.
-    const textMatch = /aria-valuetext="(-?\d+(?:\.\d+)?)% used"/.exec(tagSlice);
-    if (textMatch && Number.isFinite(Number(textMatch[1]))) {
-      usagePercent = Number(textMatch[1]);
-    } else {
-      const badgeMatch = [...headSlice.matchAll(/>(\d+(?:\.\d+)?)%<\/span>\s*<\//g)].at(-1);
-      if (badgeMatch && Number.isFinite(Number(badgeMatch[1]))) {
-        usagePercent = Number(badgeMatch[1]);
-      }
-    }
-  }
-  if (usagePercent === null || !Number.isFinite(usagePercent)) return null;
+interface ConsoleMeter {
+  usedMicroCents?: unknown;
+  limitMicroCents?: unknown;
+  resetsAt?: unknown;
+  resetAt?: unknown;
+}
 
-  const resetRe = /title="([^"]+)"[^>]*>\s*Resets in\s*([^<]+)</g;
-  let resetMatch: RegExpExecArray | null = null;
-  let last: RegExpExecArray | null = null;
-  while ((resetMatch = resetRe.exec(headSlice)) !== null) {
-    last = resetMatch;
+function parseMeter(
+  meter: ConsoleMeter | undefined,
+  fallbackResetsAt?: string
+): OpenCodeGoWindow | null {
+  if (!meter || typeof meter !== 'object') return null;
+  const used = toFiniteNumber(meter.usedMicroCents);
+  const limit = toFiniteNumber(meter.limitMicroCents);
+  if (used === null || limit === null || limit <= 0) return null;
+  const resetsAt = toIsoString(meter.resetsAt) ?? toIsoString(meter.resetAt) ?? fallbackResetsAt;
+  const usagePercent = (100 * used) / limit;
+  return resetsAt ? { usagePercent, resetsAt } : { usagePercent };
+}
+
+// The console SPA serves Go usage as JSON at /console/api/go/status. Two shapes
+// are known: { usage: { rolling|weekly|monthly: { percent, resetsAt } } } and
+// { access: { meters: { fiveHour|week|month }, endsAt } } with micro-cent meters.
+function parseConsolePayload(payload: unknown): {
+  rolling: OpenCodeGoWindow | null;
+  weekly: OpenCodeGoWindow | null;
+  monthly: OpenCodeGoWindow | null;
+} {
+  const empty = { rolling: null, weekly: null, monthly: null };
+  if (!payload || typeof payload !== 'object') return empty;
+  const root = payload as Record<string, unknown>;
+
+  const usage = (root.usage ?? null) as Record<string, ConsoleUsageWindow> | null;
+  if (usage && typeof usage === 'object') {
+    const parsed = {
+      rolling: parseUsageWindow(usage.rolling),
+      weekly: parseUsageWindow(usage.weekly),
+      monthly: parseUsageWindow(usage.monthly),
+    };
+    if (parsed.rolling || parsed.weekly || parsed.monthly) return parsed;
   }
-  if (!last) return { usagePercent };
-  const title = last[1]!.trim();
-  // Localized or timezone-free titles would be interpreted in the server's TZ.
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(title)) {
-    const titleMs = Date.parse(title);
-    if (Number.isFinite(titleMs)) {
-      return { usagePercent, resetsAt: new Date(titleMs).toISOString() };
-    }
+
+  const access = (root.access ?? null) as {
+    meters?: Record<string, ConsoleMeter>;
+    endsAt?: unknown;
+  } | null;
+  if (access && typeof access === 'object' && access.meters && typeof access.meters === 'object') {
+    const monthFallback = toIsoString(access.endsAt);
+    return {
+      rolling: parseMeter(access.meters.fiveHour),
+      weekly: parseMeter(access.meters.week),
+      monthly: parseMeter(access.meters.month, monthFallback),
+    };
   }
-  const offsetMs = parseRelativeResetToMs(last[2] ?? '');
-  if (offsetMs !== null) {
-    return { usagePercent, resetsAt: new Date(now + offsetMs).toISOString() };
-  }
-  return { usagePercent };
+
+  return empty;
 }
 
 export default defineChecker({
@@ -139,54 +120,62 @@ export default defineChecker({
       );
     }
     const configuredEndpoint = ctx.getOption<string>('endpoint', '');
-    const endpoint =
-      configuredEndpoint ||
-      `${DASHBOARD_BASE_URL}${encodeURIComponent(workspaceId)}${DASHBOARD_URL_SUFFIX}`;
+    const endpoint = configuredEndpoint || `${CONSOLE_BASE_URL}${GO_STATUS_PATH}`;
 
-    logger.silly(`Fetching OpenCode Go dashboard: ${endpoint}`);
+    logger.silly(`Fetching OpenCode Go console API: ${endpoint}`);
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), SCRAPE_TIMEOUT_MS);
-
-    let html: string;
-    try {
-      const response = await fetch(endpoint, {
-        method: 'GET',
-        headers: {
-          'User-Agent': USER_AGENT,
-          Accept: 'text/html',
-          Cookie: `auth=${authCookie}`,
-        },
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        throw new Error(`OpenCode Go dashboard error ${response.status}: ${response.statusText}`);
+    let response: Response;
+    let url = endpoint;
+    for (let redirects = 0; ; redirects++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      try {
+        response = await fetch(url, {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': USER_AGENT,
+            Accept: 'application/json',
+            Cookie: `auth=${authCookie}`,
+            'x-org-id': workspaceId,
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
       }
 
-      html = await response.text();
-    } finally {
-      clearTimeout(timeout);
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(
+          `OpenCode Go console API returned ${response.status}: auth cookie expired or invalid — ` +
+            'sign in again at https://opencode.ai/console, copy the fresh session cookie, ' +
+            'and update quota_checker.options.authCookie'
+        );
+      }
+
+      if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
+        if (redirects >= MAX_REDIRECTS) {
+          throw new Error(`OpenCode Go console API: too many redirects (>${MAX_REDIRECTS})`);
+        }
+        url = new URL(response.headers.get('location')!, url).toString();
+        logger.silly(`Following OpenCode Go redirect to: ${url}`);
+        continue;
+      }
+
+      break;
     }
 
-    const now = Date.now();
-    const rollingCard = parseCardUsage(html, 'Rolling', now);
-    const weeklyCard = parseCardUsage(html, 'Weekly', now);
-    const monthlyCard = parseCardUsage(html, 'Monthly', now);
-
-    let rolling = rollingCard;
-    let weekly = weeklyCard;
-    let monthly = monthlyCard;
-    if (!rolling && !weekly && !monthly) {
-      // Fallback for the older React-flight dashboard markup.
-      rolling = parseWindowUsage(html, 'rollingUsage', now);
-      weekly = parseWindowUsage(html, 'weeklyUsage', now);
-      monthly = parseWindowUsage(html, 'monthlyUsage', now);
+    if (!response.ok) {
+      throw new Error(`OpenCode Go console API error ${response.status}: ${response.statusText}`);
     }
+
+    const payload: unknown = await response.json();
+    const { rolling, weekly, monthly } = parseConsolePayload(payload);
 
     if (!rolling && !weekly && !monthly) {
       throw new Error(
-        'Could not parse any OpenCode Go dashboard usage windows (usage cards or rollingUsage, weeklyUsage, monthlyUsage flight data)'
+        'Could not parse any OpenCode Go console usage windows ' +
+          '(usage.rolling/weekly/monthly or access.meters.fiveHour/week/month)'
       );
     }
 
