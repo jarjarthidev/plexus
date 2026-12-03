@@ -1,4 +1,3 @@
-import { ExternalLink } from 'lucide-react';
 import React from 'react';
 
 import { Input } from '../ui/Input';
@@ -20,48 +19,21 @@ export const OpenCodeGoQuotaConfig: React.FC<OpenCodeGoQuotaConfigProps> = ({
     <div className="space-y-3">
       <div className="flex flex-col gap-1">
         <label
-          htmlFor="opencode-go-workspace-id"
+          htmlFor="opencode-go-api-key"
           className="font-body text-text-secondary text-[13px] font-medium"
         >
-          Workspace ID <span className="text-danger">*</span>
+          API Key (optional)
         </label>
         <Input
-          id="opencode-go-workspace-id"
-          value={(options.workspaceId as string) ?? ''}
-          onChange={(e) => handleChange('workspaceId', e.target.value)}
-          placeholder="Your OpenCode Go workspace ID"
-        />
-        <span className="text-text-muted text-[10px]">
-          Required. Find it in your{' '}
-          <a
-            href="https://opencode.ai"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-primary inline-flex items-center gap-1 hover:underline"
-          >
-            OpenCode dashboard <ExternalLink size={10} />
-          </a>{' '}
-          URL (e.g. opencode.ai/workspace/<span className="font-mono">your-id</span>/go).
-        </span>
-      </div>
-
-      <div className="flex flex-col gap-1">
-        <label
-          htmlFor="opencode-go-auth-cookie"
-          className="font-body text-text-secondary text-[13px] font-medium"
-        >
-          Auth Cookie <span className="text-danger">*</span>
-        </label>
-        <Input
-          id="opencode-go-auth-cookie"
+          id="opencode-go-api-key"
           type="password"
-          value={(options.authCookie as string) ?? ''}
-          onChange={(e) => handleChange('authCookie', e.target.value)}
-          placeholder="Your OpenCode auth cookie value"
+          value={(options.apiKey as string) ?? ''}
+          onChange={(e) => handleChange('apiKey', e.target.value)}
+          placeholder="oc_sk_..."
         />
         <span className="text-text-muted text-[10px]">
-          Required. Open your browser's DevTools (F12) → Application/Storage → Cookies → opencode.ai
-          → copy the <span className="font-mono">auth</span> cookie value. Treat it like a password.
+          Leave blank to use the provider's API key automatically. Set it only to override it for
+          this quota check.
         </span>
       </div>
 
@@ -76,10 +48,10 @@ export const OpenCodeGoQuotaConfig: React.FC<OpenCodeGoQuotaConfigProps> = ({
           id="opencode-go-endpoint"
           value={(options.endpoint as string) ?? ''}
           onChange={(e) => handleChange('endpoint', e.target.value)}
-          placeholder="https://opencode.ai/workspace/{id}/go"
+          placeholder="https://opencode.ai/zen/go/v1/usage"
         />
         <span className="text-text-muted text-[10px]">
-          Custom dashboard URL. Defaults to the standard OpenCode Go dashboard.
+          Custom usage endpoint URL. Defaults to the standard OpenCode Go usage API.
         </span>
       </div>
     </div>
