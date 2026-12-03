@@ -38,6 +38,30 @@ describe('OpenCodeGoQuotaConfig', () => {
     });
   }
 
+  async function mountWithSpy(options: Record<string, unknown>) {
+    const calls: Record<string, unknown>[] = [];
+    await act(async () => {
+      root.render(
+        <OpenCodeGoQuotaConfig options={options} onChange={(next) => calls.push(next)} />
+      );
+    });
+    return calls;
+  }
+
+  async function type(input: HTMLInputElement, value: string) {
+    // React tracks the DOM value through its own setter, and happy-dom only
+    // delivers onChange for a change that looks like a keystroke: go through
+    // the prototype setter and replay the keyboard events around it.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      input.dispatchEvent(new Event('focusin', { bubbles: true }));
+      input.dispatchEvent(new Event('keydown', { bubbles: true }));
+      setter?.call(input, value);
+      input.dispatchEvent(new Event('keyup', { bubbles: true }));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
   it('offers an optional API key and endpoint instead of the removed workspace credentials', async () => {
     await mount({});
 
@@ -56,5 +80,21 @@ describe('OpenCodeGoQuotaConfig', () => {
     await mount({ apiKey: 'oc_sk_test' });
     const apiKey = container.querySelector<HTMLInputElement>('input#opencode-go-api-key');
     expect(apiKey?.value).toBe('oc_sk_test');
+  });
+
+  it('drops the option when the field is cleared, so the provider key is injected', async () => {
+    const calls = await mountWithSpy({ apiKey: 'oc_sk_old' });
+    const apiKey = container.querySelector<HTMLInputElement>('input#opencode-go-api-key');
+    await type(apiKey!, '');
+
+    expect(calls.at(-1)).toEqual({});
+  });
+
+  it('keeps a typed value as-is', async () => {
+    const calls = await mountWithSpy({});
+    const endpoint = container.querySelector<HTMLInputElement>('input#opencode-go-endpoint');
+    await type(endpoint!, 'https://example.test/usage');
+
+    expect(calls.at(-1)).toEqual({ endpoint: 'https://example.test/usage' });
   });
 });

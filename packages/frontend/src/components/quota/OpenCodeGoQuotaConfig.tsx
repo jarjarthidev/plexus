@@ -11,8 +11,13 @@ export const OpenCodeGoQuotaConfig: React.FC<OpenCodeGoQuotaConfigProps> = ({
   options,
   onChange,
 }) => {
+  // Blank means "unset": config-service only injects the provider's api_key when
+  // options.apiKey is undefined, and an empty string fails the backend schema.
   const handleChange = (key: string, value: string) => {
-    onChange({ ...options, [key]: value });
+    const next = { ...options };
+    if (value.trim()) next[key] = value;
+    else delete next[key];
+    onChange(next);
   };
 
   return (
